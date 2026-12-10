@@ -5,6 +5,11 @@ AI-generated images using Google's **Nano Banana** family of models. Pick
 your vendor — **Google Gemini**, **FAL.ai**, or **Replicate** — drop in an
 API key, and generate from Blueprint, UMG, or the editor toolbar.
 
+> [!WARNING]
+> **Experimental.** This plugin is for testing and is not recommended for
+> production use yet. APIs, settings and Blueprint nodes may change between
+> versions, and requests haven't been verified against the live vendor APIs.
+
 > Looking for a list of what changed recently? See [Changelog.md](Changelog.md).
 
 ---
