@@ -1,0 +1,13 @@
+# Packaged plugin builds and release zips
+Dist/
+
+# Unreal build output
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+
+# IDE
+.vs/
+*.sln
+*.suo
