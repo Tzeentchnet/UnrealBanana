@@ -21,6 +21,18 @@ This repository is an Unreal Engine **5.8** plugin (`EngineVersion` 5.8.0, versi
   - `Engine\Build\BatchFiles\RunUAT.bat BuildPlugin -Plugin="%CD%\UnrealBanana.uplugin" -Package="%CD%\Dist\UnrealBanana" -TargetPlatforms=Win64 -Rocket`
   - The editor target needs the .NET Framework 4.6+ Developer Pack (the engine's `SwarmInterface` requires it).
   - A clean build has no warnings; keep it that way across Editor, Game Development and Shipping.
+  - Release builds ship without debug info (about 2 MB zipped instead of about 120 MB). `BuildPlugin` doesn't forward UnrealBuildTool arguments, so set it in `%APPDATA%\Unreal Engine\UnrealBuildTool\BuildConfiguration.xml` for the build only, then restore the file:
+    ```xml
+    <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
+        <BuildConfiguration>
+            <DebugInfo>None</DebugInfo>
+        </BuildConfiguration>
+    </Configuration>
+    ```
+    `DebugInfo` replaces `bDisableDebugInfo`, which UE 5.8 marks as deprecated. v0.3.0 was built with `<bDisableDebugInfo>true</bDisableDebugInfo>`; use that if `DebugInfo` isn't recognised.
+  - The linker still writes small `.pdb` stubs to `Binaries/Win64`; delete them before zipping.
+  - Release zips go in `Dist/` (git-ignored): `UnrealBanana-v<Version>-UE5.8-Win64.zip` (the packaged `Dist/UnrealBanana` folder) and `UnrealBanana-v<Version>-source.zip` (`git archive --format=zip --prefix=UnrealBanana/ -o Dist/UnrealBanana-v<Version>-source.zip v<Version>`).
+  - `Config/FilterPlugin.ini` lists the extra files `BuildPlugin` packages (`Config/`, `docs/`, README, Changelog, LICENSE). Add any new top-level file the plugin needs at runtime there.
 - Use in a game project: copy this repo to `<Project>/Plugins/UnrealBanana` and open the project; UnrealBuildTool compiles the modules on launch.
 - Regenerate project files: right-click the `.uproject` → *Generate Visual Studio project files* (or `GenerateProjectFiles.bat` in a source-built Engine root).
 
