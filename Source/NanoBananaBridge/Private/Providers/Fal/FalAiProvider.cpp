@@ -1,161 +1,203 @@
 #include "FalAiProvider.h"
-#include "../../Http/Base64Image.h"
-#include "../../Http/PollLoop.h"
+#include "Http/Base64Image.h"
+#include "Http/ImageDownloader.h"
+#include "Http/JsonResponseScanner.h"
+#include "Http/PollLoop.h"
+#include "NanoBananaModelRegistry.h"
 #include "NanoBananaSettings.h"
 #include "HttpModule.h"
 #include "Interfaces/IHttpResponse.h"
 #include "Dom/JsonObject.h"
-#include "Serialization/JsonReader.h"
-#include "Serialization/JsonSerializer.h"
-#include "Serialization/JsonWriter.h"
 
-FString FFalAiProvider::ResolveModelSlug(ENanoBananaModel Model, const FString& CustomModelId)
+namespace
 {
-    switch (Model)
+    FString FalTrimSlash(FString S)
     {
-    case ENanoBananaModel::NanoBanana:    return TEXT("fal-ai/nano-banana");
-    case ENanoBananaModel::NanoBanana2:   return TEXT("fal-ai/nano-banana-2");
-    case ENanoBananaModel::NanoBananaPro: return TEXT("fal-ai/nano-banana-pro");
-    case ENanoBananaModel::Custom:        return CustomModelId.IsEmpty() ? TEXT("fal-ai/nano-banana") : CustomModelId;
-    default:                              return TEXT("fal-ai/nano-banana");
+        S.TrimStartAndEndInline();
+        while (S.EndsWith(TEXT("/"))) S.LeftChopInline(1);
+        return S;
     }
-}
 
-static FString TrimSlash(FString S)
-{
-    if (S.EndsWith(TEXT("/"))) S.LeftChopInline(1);
-    return S;
+    FString FalQueueBase(const FString& Override)
+    {
+        return Override.TrimStartAndEnd().IsEmpty() ? TEXT("https://queue.fal.run") : FalTrimSlash(Override);
+    }
+
+    // FAL queue status/result paths use the app id ("owner/app"), not sub-paths like "/edit".
+    FString FalAppIdFromSlug(const FString& Slug)
+    {
+        TArray<FString> Segs;
+        Slug.ParseIntoArray(Segs, TEXT("/"));
+        return Segs.Num() >= 2 ? Segs[0] + TEXT("/") + Segs[1] : Slug;
+    }
+
+    float FalRequestTimeout()
+    {
+        return (float)FMath::Max(5, UNanoBananaSettings::Get().RequestTimeoutSeconds);
+    }
+
+    FString FalErrorDetail(const FString& Body)
+    {
+        FString Detail;
+        const TSharedPtr<FJsonObject> J = NanoBanana::Json::Parse(Body);
+        if (J.IsValid() && !J->TryGetStringField(TEXT("detail"), Detail))
+        {
+            NanoBanana::Json::TryGetStringPath(J, TEXT("detail.0.msg"), Detail);
+        }
+        return Detail.IsEmpty() ? Body.Left(512) : Detail;
+    }
 }
 
 FString FFalAiProvider::BuildSyncUrl(const FString& Override, const FString& Slug)
 {
-    const FString Base = Override.IsEmpty() ? TEXT("https://fal.run") : TrimSlash(Override);
+    const FString Base = Override.TrimStartAndEnd().IsEmpty() ? TEXT("https://fal.run") : FalTrimSlash(Override);
     return FString::Printf(TEXT("%s/%s"), *Base, *Slug);
 }
 
 FString FFalAiProvider::BuildQueueSubmitUrl(const FString& Override, const FString& Slug)
 {
-    const FString Base = Override.IsEmpty() ? TEXT("https://queue.fal.run") : TrimSlash(Override);
-    return FString::Printf(TEXT("%s/%s"), *Base, *Slug);
+    return FString::Printf(TEXT("%s/%s"), *FalQueueBase(Override), *Slug);
 }
 
 FString FFalAiProvider::BuildQueueStatusUrl(const FString& Override, const FString& Slug, const FString& RequestId)
 {
-    const FString Base = Override.IsEmpty() ? TEXT("https://queue.fal.run") : TrimSlash(Override);
-    return FString::Printf(TEXT("%s/%s/requests/%s/status"), *Base, *Slug, *RequestId);
+    return FString::Printf(TEXT("%s/%s/requests/%s/status"), *FalQueueBase(Override), *FalAppIdFromSlug(Slug), *RequestId);
 }
 
 FString FFalAiProvider::BuildQueueResultUrl(const FString& Override, const FString& Slug, const FString& RequestId)
 {
-    const FString Base = Override.IsEmpty() ? TEXT("https://queue.fal.run") : TrimSlash(Override);
-    return FString::Printf(TEXT("%s/%s/requests/%s"), *Base, *Slug, *RequestId);
+    return FString::Printf(TEXT("%s/%s/requests/%s"), *FalQueueBase(Override), *FalAppIdFromSlug(Slug), *RequestId);
 }
 
-FString FFalAiProvider::BuildRequestJson(const FNanoBananaRequest& Request, const TArray<TArray<uint8>>& EncodedReferences)
+FString FFalAiProvider::BuildRequestJson(const FNanoBananaRequest& Request, const FNanoBananaModelInfo* ModelInfo,
+    const TArray<TArray<uint8>>& EncodedReferences, int32 NumImages)
 {
-    TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+    TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 
-    Root->SetStringField(TEXT("prompt"), Request.Prompt);
-    Root->SetNumberField(TEXT("num_images"), FMath::Max(1, Request.NumImages));
+    // No negative_prompt: FAL's Nano Banana schemas don't have one. It's folded into the prompt.
+    Root->SetStringField(TEXT("prompt"), FNanoBananaTypeUtils::BuildEffectivePrompt(Request));
+    Root->SetNumberField(TEXT("num_images"), FMath::Clamp(NumImages, 1, 4));
     Root->SetStringField(TEXT("output_format"),
         Request.OutputFormat == ENanoBananaOutputFormat::JPEG ? TEXT("jpeg") :
         Request.OutputFormat == ENanoBananaOutputFormat::WebP ? TEXT("webp") : TEXT("png"));
 
-    if (Request.Aspect != ENanoBananaAspect::Auto)
+    if (Request.Aspect == ENanoBananaAspect::MatchInput)
+    {
+        Root->SetStringField(TEXT("aspect_ratio"), TEXT("auto"));
+    }
+    else if (Request.Aspect != ENanoBananaAspect::Auto)
     {
         Root->SetStringField(TEXT("aspect_ratio"), FNanoBananaTypeUtils::AspectToString(Request.Aspect));
     }
-    if (Request.Resolution != ENanoBananaResolution::Auto)
+
+    const bool bAcceptsResolution = !ModelInfo || ModelInfo->bAcceptsResolutionParam;
+    const FString Res = FNanoBananaTypeUtils::ResolutionToString(Request.Resolution);
+    if (bAcceptsResolution && !Res.IsEmpty())
     {
-        Root->SetStringField(TEXT("resolution"), FNanoBananaTypeUtils::ResolutionToString(Request.Resolution));
+        Root->SetStringField(TEXT("resolution"), Res);
     }
+
+    const FString Thinking = FNanoBananaTypeUtils::ThinkingLevelToString(Request.ThinkingLevel);
+    if (!Thinking.IsEmpty())
+    {
+        Root->SetStringField(TEXT("thinking_level"), Thinking);
+    }
+
     if (Request.Seed != 0)
     {
         Root->SetNumberField(TEXT("seed"), Request.Seed);
     }
-    if (!Request.NegativePrompt.IsEmpty())
-    {
-        Root->SetStringField(TEXT("negative_prompt"), Request.NegativePrompt);
-    }
 
+    // Only edit endpoints take image_urls; the registry routes requests with references there.
     if (EncodedReferences.Num() > 0)
     {
-        // FAL nano-banana edit endpoints accept image_urls (data URI strings work).
         TArray<TSharedPtr<FJsonValue>> Urls;
         for (const TArray<uint8>& Img : EncodedReferences)
         {
             if (Img.Num() == 0) continue;
-            const FString Mime = NanoBanana::Image::SniffImageMimeType(Img);
-            const FString Uri = NanoBanana::Image::PngBytesToDataUri(Img, Mime);
-            Urls.Add(MakeShared<FJsonValueString>(Uri));
+            Urls.Add(MakeShared<FJsonValueString>(
+                NanoBanana::Image::BytesToDataUri(Img, NanoBanana::Image::SniffImageMimeType(Img))));
         }
-        if (Urls.Num() > 0)
-        {
-            Root->SetArrayField(TEXT("image_urls"), Urls);
-            // Some models also accept singular image_url for the first image.
-            Root->SetStringField(TEXT("image_url"), Urls[0]->AsString());
-        }
+        Root->SetArrayField(TEXT("image_urls"), Urls);
     }
 
-    FString Out;
-    TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Out);
-    FJsonSerializer::Serialize(Root.ToSharedRef(), Writer);
-    return Out;
+    return NanoBanana::Json::Serialize(Root);
 }
 
-void FFalAiProvider::Submit(const FNanoBananaRequest& Request, const FProviderCallbacks& Callbacks)
+bool FFalAiProvider::ParseResultImageUrls(const FString& Body, TArray<FString>& OutUrls)
+{
+    OutUrls.Reset();
+    const TSharedPtr<FJsonObject> Json = NanoBanana::Json::Parse(Body);
+    if (!Json.IsValid()) return false;
+
+    auto ReadImages = [&OutUrls](const TSharedPtr<FJsonObject>& Obj)
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+        if (Obj.IsValid() && Obj->TryGetArrayField(TEXT("images"), Arr) && Arr)
+        {
+            for (const TSharedPtr<FJsonValue>& V : *Arr)
+            {
+                FString Url;
+                if (V.IsValid() && V->Type == EJson::Object && V->AsObject()->TryGetStringField(TEXT("url"), Url) && !Url.IsEmpty())
+                {
+                    OutUrls.Add(Url);
+                }
+            }
+        }
+    };
+
+    ReadImages(Json);
+    if (OutUrls.Num() == 0)
+    {
+        const TSharedPtr<FJsonObject>* Data = nullptr;
+        if (Json->TryGetObjectField(TEXT("data"), Data))
+        {
+            ReadImages(*Data);
+        }
+    }
+    return OutUrls.Num() > 0;
+}
+
+void FFalAiProvider::Submit(const FProviderRequest& PR, const FProviderCallbacks& Callbacks)
 {
     const UNanoBananaSettings& S = UNanoBananaSettings::Get();
-    const FString ApiKey = S.GetEffectiveApiKey(ENanoBananaVendor::Fal);
-    if (ApiKey.IsEmpty())
-    {
-        if (Callbacks.OnFailure) Callbacks.OnFailure(TEXT("FAL: missing API key (set in Project Settings or FAL_KEY env var)."));
-        return;
-    }
-
-    TArray<TArray<uint8>> Refs;
-    NanoBanana::Image::ResolveAllReferences(Request, Refs);
-
-    const FString Slug = ResolveModelSlug(Request.Model, Request.CustomModelId);
-    const FString Body = BuildRequestJson(Request, Refs);
+    const FString Body = BuildRequestJson(PR.Request, PR.ModelInfo, *PR.References, PR.NumImages);
 
     if (Callbacks.OnRequestBuilt) Callbacks.OnRequestBuilt(Body);
 
     if (S.Fal.bAlwaysUseQueue)
     {
-        SubmitQueue(Slug, Body, ApiKey, Callbacks);
+        SubmitQueue(PR.ModelId, Body, PR.ApiKey, Callbacks);
     }
     else
     {
-        const FString SyncUrl = BuildSyncUrl(S.Fal.SyncBaseUrlOverride, Slug);
-        SubmitSync(SyncUrl, Body, ApiKey, Callbacks);
+        SubmitSync(PR.ModelId, Body, PR.ApiKey, Callbacks);
     }
 }
 
-void FFalAiProvider::SubmitSync(const FString& Url, const FString& Body, const FString& ApiKey, const FProviderCallbacks& Callbacks)
+void FFalAiProvider::SubmitSync(const FString& Slug, const FString& Body, const FString& ApiKey, const FProviderCallbacks& Callbacks)
 {
-    if (Callbacks.OnProgress) Callbacks.OnProgress(0.2f, TEXT("FAL sync request"));
+    if (Callbacks.OnProgress) Callbacks.OnProgress(0.2f, FString::Printf(TEXT("FAL %s"), *Slug));
     const UNanoBananaSettings& S = UNanoBananaSettings::Get();
 
     TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Req = FHttpModule::Get().CreateRequest();
     InFlight = Req;
-    Req->SetURL(Url);
+    Req->SetURL(BuildSyncUrl(S.Fal.SyncBaseUrlOverride, Slug));
     Req->SetVerb(TEXT("POST"));
     Req->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
     Req->SetHeader(TEXT("Authorization"), FString::Printf(TEXT("Key %s"), *ApiKey));
-    Req->SetTimeout((float)FMath::Max(5, S.RequestTimeoutSeconds));
+    Req->SetTimeout(FalRequestTimeout());
     Req->SetContentAsString(Body);
 
     TWeakPtr<FFalAiProvider, ESPMode::ThreadSafe> WeakThis = StaticCastSharedRef<FFalAiProvider>(AsShared());
     Req->OnProcessRequestComplete().BindLambda(
-        [WeakThis, Callbacks, Body, ApiKey](FHttpRequestPtr ReqPtr, FHttpResponsePtr Resp, bool bSucceeded)
+        [WeakThis, Callbacks, Slug, Body, ApiKey](FHttpRequestPtr ReqPtr, FHttpResponsePtr Resp, bool bSucceeded)
         {
             TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> Pinned = WeakThis.Pin();
             if (!Pinned.IsValid() || Pinned->bCanceled) return;
             Pinned->InFlight.Reset();
 
-            const bool bTimeout = !bSucceeded || !Resp.IsValid();
-            if (!bTimeout)
+            if (bSucceeded && Resp.IsValid())
             {
                 const int32 Code = Resp->GetResponseCode();
                 const FString RespStr = Resp->GetContentAsString();
@@ -164,22 +206,27 @@ void FFalAiProvider::SubmitSync(const FString& Url, const FString& Body, const F
                     Pinned->HandleResultPayload(RespStr, Callbacks);
                     return;
                 }
-                // Hard failure (auth, bad request) — don't bother queuing.
-                if (Code == 401 || Code == 403 || Code == 422)
+                if (Code < 500)
                 {
-                    if (Callbacks.OnFailure) Callbacks.OnFailure(FString::Printf(TEXT("FAL HTTP %d: %s"), Code, *RespStr.Left(512)));
+                    if (Callbacks.OnFailure) Callbacks.OnFailure(FString::Printf(TEXT("FAL HTTP %d (%s): %s"), Code, *Slug, *FalErrorDetail(RespStr)));
+                    return;
+                }
+                // 5xx: FAL didn't produce a result; the queue is a safe retry.
+            }
+            else
+            {
+                const EHttpFailureReason Reason = ReqPtr.IsValid() ? ReqPtr->GetFailureReason() : EHttpFailureReason::Other;
+                if (Reason != EHttpFailureReason::ConnectionError)
+                {
+                    // Read timeout: the job may still be running (and billed). Don't submit it again.
+                    if (Callbacks.OnFailure) Callbacks.OnFailure(FString::Printf(
+                        TEXT("FAL sync request didn't finish within %d s. Raise RequestTimeoutSeconds or enable 'Always Use Queue' for slow models and high resolutions."),
+                        UNanoBananaSettings::Get().RequestTimeoutSeconds));
                     return;
                 }
             }
 
-            // Soft failure (timeout, 5xx) — fall back to queue.
-            if (Callbacks.OnProgress) Callbacks.OnProgress(0.25f, TEXT("FAL sync timed out — switching to queue"));
-            // Re-derive slug from URL (last 2 path components).
-            FString Url2 = ReqPtr.IsValid() ? ReqPtr->GetURL() : FString();
-            const int32 SlashIdx = Url2.Find(TEXT("/fal-ai/"));
-            FString Slug = (SlashIdx != INDEX_NONE) ? Url2.RightChop(SlashIdx + 1) : TEXT("fal-ai/nano-banana");
-            // Strip query string if any.
-            int32 Q = INDEX_NONE; if (Slug.FindChar('?', Q)) Slug.LeftInline(Q);
+            if (Callbacks.OnProgress) Callbacks.OnProgress(0.25f, TEXT("FAL sync unavailable, using the queue"));
             Pinned->SubmitQueue(Slug, Body, ApiKey, Callbacks);
         });
     Req->ProcessRequest();
@@ -190,16 +237,17 @@ void FFalAiProvider::SubmitQueue(const FString& Slug, const FString& Body, const
     const UNanoBananaSettings& S = UNanoBananaSettings::Get();
     if (Callbacks.OnProgress) Callbacks.OnProgress(0.3f, TEXT("FAL queue submit"));
 
-    TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Submit = FHttpModule::Get().CreateRequest();
-    InFlight = Submit;
-    Submit->SetURL(BuildQueueSubmitUrl(S.Fal.QueueBaseUrlOverride, Slug));
-    Submit->SetVerb(TEXT("POST"));
-    Submit->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
-    Submit->SetHeader(TEXT("Authorization"), FString::Printf(TEXT("Key %s"), *ApiKey));
-    Submit->SetContentAsString(Body);
+    TSharedRef<IHttpRequest, ESPMode::ThreadSafe> SubmitReq = FHttpModule::Get().CreateRequest();
+    InFlight = SubmitReq;
+    SubmitReq->SetURL(BuildQueueSubmitUrl(S.Fal.QueueBaseUrlOverride, Slug));
+    SubmitReq->SetVerb(TEXT("POST"));
+    SubmitReq->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
+    SubmitReq->SetHeader(TEXT("Authorization"), FString::Printf(TEXT("Key %s"), *ApiKey));
+    SubmitReq->SetTimeout(FalRequestTimeout());
+    SubmitReq->SetContentAsString(Body);
 
     TWeakPtr<FFalAiProvider, ESPMode::ThreadSafe> WeakThis = StaticCastSharedRef<FFalAiProvider>(AsShared());
-    Submit->OnProcessRequestComplete().BindLambda(
+    SubmitReq->OnProcessRequestComplete().BindLambda(
         [WeakThis, Callbacks, Slug, ApiKey](FHttpRequestPtr, FHttpResponsePtr Resp, bool bSucceeded)
         {
             TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> Pinned = WeakThis.Pin();
@@ -207,34 +255,33 @@ void FFalAiProvider::SubmitQueue(const FString& Slug, const FString& Body, const
             Pinned->InFlight.Reset();
             if (!bSucceeded || !Resp.IsValid())
             {
-                if (Callbacks.OnFailure) Callbacks.OnFailure(TEXT("FAL queue submit failed (network)."));
+                if (Callbacks.OnFailure) Callbacks.OnFailure(TEXT("FAL queue submit failed (network error or timeout)."));
                 return;
             }
             const int32 Code = Resp->GetResponseCode();
             const FString RespStr = Resp->GetContentAsString();
             if (Code < 200 || Code >= 300)
             {
-                if (Callbacks.OnFailure) Callbacks.OnFailure(FString::Printf(TEXT("FAL queue HTTP %d: %s"), Code, *RespStr.Left(512)));
+                if (Callbacks.OnFailure) Callbacks.OnFailure(FString::Printf(TEXT("FAL queue HTTP %d (%s): %s"), Code, *Slug, *FalErrorDetail(RespStr)));
                 return;
             }
 
-            // Parse request_id and start polling status.
-            TSharedPtr<FJsonObject> Json;
-            TSharedRef<TJsonReader<>> R = TJsonReaderFactory<>::Create(RespStr);
-            FString RequestId;
-            if (FJsonSerializer::Deserialize(R, Json) && Json.IsValid())
+            const TSharedPtr<FJsonObject> Json = NanoBanana::Json::Parse(RespStr);
+            FString RequestId, StatusUrl, ResultUrl;
+            if (Json.IsValid())
             {
                 Json->TryGetStringField(TEXT("request_id"), RequestId);
+                Json->TryGetStringField(TEXT("status_url"), StatusUrl);
+                Json->TryGetStringField(TEXT("response_url"), ResultUrl);
             }
-            if (RequestId.IsEmpty())
+            if (RequestId.IsEmpty() && (StatusUrl.IsEmpty() || ResultUrl.IsEmpty()))
             {
-                if (Callbacks.OnFailure) Callbacks.OnFailure(TEXT("FAL queue: response missing request_id."));
+                if (Callbacks.OnFailure) Callbacks.OnFailure(TEXT("FAL queue: response has no request_id."));
                 return;
             }
-
             const UNanoBananaSettings& S2 = UNanoBananaSettings::Get();
-            const FString StatusUrl = BuildQueueStatusUrl(S2.Fal.QueueBaseUrlOverride, Slug, RequestId);
-            const FString ResultUrl = BuildQueueResultUrl(S2.Fal.QueueBaseUrlOverride, Slug, RequestId);
+            if (StatusUrl.IsEmpty()) StatusUrl = BuildQueueStatusUrl(S2.Fal.QueueBaseUrlOverride, Slug, RequestId);
+            if (ResultUrl.IsEmpty()) ResultUrl = BuildQueueResultUrl(S2.Fal.QueueBaseUrlOverride, Slug, RequestId);
 
             using namespace NanoBanana::Http;
             TSharedPtr<FPollLoop, ESPMode::ThreadSafe> Loop = MakeShared<FPollLoop, ESPMode::ThreadSafe>();
@@ -246,24 +293,33 @@ void FFalAiProvider::SubmitQueue(const FString& Slug, const FString& Body, const
                 Q->SetURL(StatusUrl);
                 Q->SetVerb(TEXT("GET"));
                 Q->SetHeader(TEXT("Authorization"), FString::Printf(TEXT("Key %s"), *ApiKey));
+                Q->SetTimeout(FalRequestTimeout());
                 return Q;
             };
-            Loop->DecideFn = [](int32 HttpCode, const FString& Body, FString& OutErr) -> EPollDecision
+            Loop->DecideFn = [](int32 HttpCode, const FString& StatusBody, FString& OutErr) -> EPollDecision
             {
                 if (HttpCode < 200 || HttpCode >= 300)
                 {
-                    OutErr = FString::Printf(TEXT("FAL status HTTP %d: %s"), HttpCode, *Body.Left(256));
+                    OutErr = FString::Printf(TEXT("FAL status HTTP %d: %s"), HttpCode, *StatusBody.Left(256));
                     return EPollDecision::Failed;
                 }
-                TSharedPtr<FJsonObject> J;
-                TSharedRef<TJsonReader<>> R = TJsonReaderFactory<>::Create(Body);
-                if (FJsonSerializer::Deserialize(R, J) && J.IsValid())
+                const TSharedPtr<FJsonObject> J = NanoBanana::Json::Parse(StatusBody);
+                FString St;
+                if (J.IsValid() && J->TryGetStringField(TEXT("status"), St))
                 {
-                    FString St; J->TryGetStringField(TEXT("status"), St);
-                    if (St.Equals(TEXT("COMPLETED"), ESearchCase::IgnoreCase)) return EPollDecision::Succeeded;
+                    if (St.Equals(TEXT("COMPLETED"), ESearchCase::IgnoreCase))
+                    {
+                        FString Err;
+                        if (J->TryGetStringField(TEXT("error"), Err) && !Err.IsEmpty())
+                        {
+                            OutErr = FString::Printf(TEXT("FAL job failed: %s"), *Err.Left(512));
+                            return EPollDecision::Failed;
+                        }
+                        return EPollDecision::Succeeded;
+                    }
                     if (St.Equals(TEXT("FAILED"), ESearchCase::IgnoreCase) || St.Equals(TEXT("ERROR"), ESearchCase::IgnoreCase))
                     {
-                        OutErr = FString::Printf(TEXT("FAL job failed: %s"), *Body.Left(512));
+                        OutErr = FString::Printf(TEXT("FAL job failed: %s"), *StatusBody.Left(512));
                         return EPollDecision::Failed;
                     }
                 }
@@ -271,7 +327,7 @@ void FFalAiProvider::SubmitQueue(const FString& Slug, const FString& Body, const
             };
             Loop->OnProgress = [Callbacks](float F)
             {
-                if (Callbacks.OnProgress) Callbacks.OnProgress(0.3f + 0.5f * F, TEXT("FAL polling..."));
+                if (Callbacks.OnProgress) Callbacks.OnProgress(0.3f + 0.5f * F, TEXT("FAL queue: waiting"));
             };
             Loop->OnFailed = [Callbacks](const FString& E)
             {
@@ -279,126 +335,74 @@ void FFalAiProvider::SubmitQueue(const FString& Slug, const FString& Body, const
             };
             Loop->OnSucceeded = [WeakThis, Callbacks, ResultUrl, ApiKey](const FString& /*StatusBody*/)
             {
-                TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> P = WeakThis.Pin();
-                if (!P.IsValid() || P->bCanceled) return;
-                if (Callbacks.OnProgress) Callbacks.OnProgress(0.85f, TEXT("FAL fetching result"));
-                TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Get = FHttpModule::Get().CreateRequest();
-                P->InFlight = Get;
-                Get->SetURL(ResultUrl);
-                Get->SetVerb(TEXT("GET"));
-                Get->SetHeader(TEXT("Authorization"), FString::Printf(TEXT("Key %s"), *ApiKey));
-                TWeakPtr<FFalAiProvider, ESPMode::ThreadSafe> Wk = WeakThis;
-                Get->OnProcessRequestComplete().BindLambda(
-                    [Wk, Callbacks](FHttpRequestPtr, FHttpResponsePtr Resp2, bool bOK)
-                    {
-                        TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> P2 = Wk.Pin();
-                        if (!P2.IsValid() || P2->bCanceled) return;
-                        P2->InFlight.Reset();
-                        if (!bOK || !Resp2.IsValid())
-                        {
-                            if (Callbacks.OnFailure) Callbacks.OnFailure(TEXT("FAL result fetch failed."));
-                            return;
-                        }
-                        P2->HandleResultPayload(Resp2->GetContentAsString(), Callbacks);
-                    });
-                Get->ProcessRequest();
+                if (TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> P = WeakThis.Pin())
+                {
+                    if (!P->bCanceled) P->FetchResult(ResultUrl, ApiKey, Callbacks);
+                }
             };
             Loop->Start();
         });
-    Submit->ProcessRequest();
+    SubmitReq->ProcessRequest();
+}
+
+void FFalAiProvider::FetchResult(const FString& ResultUrl, const FString& ApiKey, const FProviderCallbacks& Callbacks)
+{
+    if (Callbacks.OnProgress) Callbacks.OnProgress(0.85f, TEXT("FAL fetching result"));
+    TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Get = FHttpModule::Get().CreateRequest();
+    InFlight = Get;
+    Get->SetURL(ResultUrl);
+    Get->SetVerb(TEXT("GET"));
+    Get->SetHeader(TEXT("Authorization"), FString::Printf(TEXT("Key %s"), *ApiKey));
+    Get->SetTimeout(FalRequestTimeout());
+    TWeakPtr<FFalAiProvider, ESPMode::ThreadSafe> WeakThis = StaticCastSharedRef<FFalAiProvider>(AsShared());
+    Get->OnProcessRequestComplete().BindLambda(
+        [WeakThis, Callbacks](FHttpRequestPtr, FHttpResponsePtr Resp, bool bOK)
+        {
+            TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> P = WeakThis.Pin();
+            if (!P.IsValid() || P->bCanceled) return;
+            P->InFlight.Reset();
+            if (!bOK || !Resp.IsValid())
+            {
+                if (Callbacks.OnFailure) Callbacks.OnFailure(TEXT("FAL result fetch failed (network error or timeout)."));
+                return;
+            }
+            const int32 Code = Resp->GetResponseCode();
+            if (Code < 200 || Code >= 300)
+            {
+                if (Callbacks.OnFailure) Callbacks.OnFailure(FString::Printf(TEXT("FAL result HTTP %d: %s"), Code, *FalErrorDetail(Resp->GetContentAsString())));
+                return;
+            }
+            P->HandleResultPayload(Resp->GetContentAsString(), Callbacks);
+        });
+    Get->ProcessRequest();
 }
 
 void FFalAiProvider::HandleResultPayload(const FString& Body, const FProviderCallbacks& Callbacks)
 {
-    TSharedPtr<FJsonObject> Json;
-    TSharedRef<TJsonReader<>> R = TJsonReaderFactory<>::Create(Body);
-    if (!FJsonSerializer::Deserialize(R, Json) || !Json.IsValid())
-    {
-        if (Callbacks.OnFailure) Callbacks.OnFailure(TEXT("FAL: failed to parse result JSON."));
-        return;
-    }
-
     TArray<FString> Urls;
-    const TArray<TSharedPtr<FJsonValue>>* ImagesArr = nullptr;
-    if (Json->TryGetArrayField(TEXT("images"), ImagesArr) && ImagesArr)
-    {
-        for (const TSharedPtr<FJsonValue>& V : *ImagesArr)
-        {
-            if (V.IsValid() && V->Type == EJson::Object)
-            {
-                FString Url; V->AsObject()->TryGetStringField(TEXT("url"), Url);
-                if (!Url.IsEmpty()) Urls.Add(Url);
-            }
-        }
-    }
-    if (Urls.Num() == 0)
-    {
-        // Some FAL responses nest under "data" or expose "image" singular.
-        const TSharedPtr<FJsonObject>* Data = nullptr;
-        if (Json->TryGetObjectField(TEXT("data"), Data) && Data && Data->IsValid())
-        {
-            const TArray<TSharedPtr<FJsonValue>>* Arr2 = nullptr;
-            if ((*Data)->TryGetArrayField(TEXT("images"), Arr2) && Arr2)
-            {
-                for (const TSharedPtr<FJsonValue>& V : *Arr2)
-                {
-                    if (V.IsValid() && V->Type == EJson::Object)
-                    {
-                        FString Url; V->AsObject()->TryGetStringField(TEXT("url"), Url);
-                        if (!Url.IsEmpty()) Urls.Add(Url);
-                    }
-                }
-            }
-        }
-    }
-
-    if (Urls.Num() == 0)
+    if (!ParseResultImageUrls(Body, Urls))
     {
         if (Callbacks.OnFailure) Callbacks.OnFailure(FString::Printf(TEXT("FAL: result had no image URLs. Body: %s"), *Body.Left(512)));
         return;
     }
 
-    FetchImageUrls(Urls, Callbacks, Body);
-}
-
-void FFalAiProvider::FetchImageUrls(const TArray<FString>& Urls, const FProviderCallbacks& Callbacks, const FString& RawResponse)
-{
-    // Issue parallel GETs and assemble in order.
-    TSharedRef<TArray<TArray<uint8>>> Bucket = MakeShared<TArray<TArray<uint8>>>();
-    Bucket->SetNum(Urls.Num());
-    TSharedRef<int32> Pending = MakeShared<int32>(Urls.Num());
-    TSharedRef<bool> Failed = MakeShared<bool>(false);
-
+    if (Callbacks.OnProgress) Callbacks.OnProgress(0.9f, TEXT("FAL downloading images"));
+    using namespace NanoBanana::Http;
+    Downloads = MakeShared<FImageDownloadBatch, ESPMode::ThreadSafe>();
     TWeakPtr<FFalAiProvider, ESPMode::ThreadSafe> WeakThis = StaticCastSharedRef<FFalAiProvider>(AsShared());
-
-    for (int32 i = 0; i < Urls.Num(); ++i)
+    Downloads->OnSucceeded = [WeakThis, Callbacks, Body](TArray<TArray<uint8>> Images)
     {
-        const FString Url = Urls[i];
-        TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Get = FHttpModule::Get().CreateRequest();
-        Get->SetURL(Url);
-        Get->SetVerb(TEXT("GET"));
-        const int32 Index = i;
-        Get->OnProcessRequestComplete().BindLambda(
-            [WeakThis, Callbacks, Bucket, Pending, Failed, Index, RawResponse]
-            (FHttpRequestPtr, FHttpResponsePtr Resp, bool bOK)
-            {
-                TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> P = WeakThis.Pin();
-                if (!P.IsValid() || P->bCanceled) return;
-                if (*Failed) return;
-                if (!bOK || !Resp.IsValid() || Resp->GetResponseCode() < 200 || Resp->GetResponseCode() >= 300)
-                {
-                    *Failed = true;
-                    if (Callbacks.OnFailure) Callbacks.OnFailure(FString::Printf(TEXT("FAL image download failed (index %d)."), Index));
-                    return;
-                }
-                (*Bucket)[Index] = Resp->GetContent();
-                if (--(*Pending) == 0)
-                {
-                    if (Callbacks.OnSuccess) Callbacks.OnSuccess(MoveTemp(*Bucket), RawResponse);
-                }
-            });
-        Get->ProcessRequest();
-    }
+        TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> P = WeakThis.Pin();
+        if (!P.IsValid() || P->bCanceled) return;
+        if (Callbacks.OnSuccess) Callbacks.OnSuccess(MoveTemp(Images), Body);
+    };
+    Downloads->OnFailed = [WeakThis, Callbacks](const FString& Err)
+    {
+        TSharedPtr<FFalAiProvider, ESPMode::ThreadSafe> P = WeakThis.Pin();
+        if (!P.IsValid() || P->bCanceled) return;
+        if (Callbacks.OnFailure) Callbacks.OnFailure(Err);
+    };
+    Downloads->Start(Urls, FalRequestTimeout(), TEXT("FAL"));
 }
 
 void FFalAiProvider::Cancel()
@@ -406,4 +410,5 @@ void FFalAiProvider::Cancel()
     bCanceled = true;
     if (InFlight.IsValid()) { InFlight->CancelRequest(); InFlight.Reset(); }
     if (Poll.IsValid()) { Poll->Cancel(); Poll.Reset(); }
+    if (Downloads.IsValid()) { Downloads->Cancel(); Downloads.Reset(); }
 }

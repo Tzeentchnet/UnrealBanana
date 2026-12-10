@@ -1,84 +1,121 @@
 #include "ViewportCaptureLibrary.h"
+#include "Containers/Ticker.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
 #include "Engine/World.h"
-#include "Engine/GameViewportClient.h"
+#include "HAL/PlatformFileManager.h"
 #include "ImageUtils.h"
-#include "IImageWrapper.h"
-#include "IImageWrapperModule.h"
-#include "Modules/ModuleManager.h"
-#include "Misc/Paths.h"
 #include "Misc/FileHelper.h"
-#include "HAL/PlatformFilemanager.h"
-#include "HighResScreenshot.h"
-#include "Engine/Engine.h"
+#include "Misc/Paths.h"
+#include "TextureResource.h"
+#include "UnrealClient.h"
 
-static void EnsureDirectory(const FString& InDir)
+namespace
 {
-    IPlatformFile& PF = FPlatformFileManager::Get().GetPlatformFile();
-    if (!PF.DirectoryExists(*InDir))
+    void EnsureDirectory(const FString& InDir)
     {
-        PF.CreateDirectoryTree(*InDir);
+        IPlatformFile& PF = FPlatformFileManager::Get().GetPlatformFile();
+        if (!PF.DirectoryExists(*InDir))
+        {
+            PF.CreateDirectoryTree(*InDir);
+        }
     }
+
+    /** One pending capture: the screenshot handler and its timeout, removed together. */
+    struct FPendingCapture
+    {
+        FDelegateHandle ScreenshotHandle;
+        FTSTicker::FDelegateHandle TimeoutHandle;
+        FOnViewportCapturedNative OnCaptured;
+        bool bDone = false;
+
+        void Complete(const FViewportCaptureResult& Result, const FString& SavedPath)
+        {
+            if (bDone) return;
+            bDone = true;
+            UGameViewportClient::OnScreenshotCaptured().Remove(ScreenshotHandle);
+            if (TimeoutHandle.IsValid())
+            {
+                FTSTicker::GetCoreTicker().RemoveTicker(TimeoutHandle);
+                TimeoutHandle.Reset();
+            }
+            if (OnCaptured)
+            {
+                FOnViewportCapturedNative Cb = MoveTemp(OnCaptured);
+                Cb(Result, SavedPath);
+            }
+        }
+    };
 }
 
 void UViewportCaptureLibrary::CaptureCurrentViewportToPNG(UObject* WorldContextObject, bool bShowUI, const FString& OptionalOutputPath, FOnViewportCaptured OnCaptured)
 {
-    if (!GEngine || !GEngine->GameViewport)
-    {
-        if (OnCaptured.IsBound())
+    CaptureViewportNative(WorldContextObject, bShowUI, OptionalOutputPath,
+        [OnCaptured](const FViewportCaptureResult& Result, const FString& SavedPath)
         {
-            FViewportCaptureResult Empty; OnCaptured.Execute(Empty, TEXT(""));
-        }
+            OnCaptured.ExecuteIfBound(Result, SavedPath);
+        });
+}
+
+void UViewportCaptureLibrary::CaptureViewportNative(UObject* WorldContextObject, bool bShowUI, const FString& OptionalOutputPath,
+    FOnViewportCapturedNative OnCaptured, float TimeoutSeconds)
+{
+    UWorld* World = (GEngine && WorldContextObject)
+        ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull)
+        : nullptr;
+    UGameViewportClient* GVC = World ? World->GetGameViewport() : nullptr;
+    if (!GVC && GEngine)
+    {
+        GVC = GEngine->GameViewport;
+    }
+    if (!GVC)
+    {
+        if (OnCaptured) OnCaptured(FViewportCaptureResult(), FString());
         return;
     }
 
-    UGameViewportClient* GVC = GEngine->GameViewport;
+    TSharedRef<FPendingCapture> Pending = MakeShared<FPendingCapture>();
+    Pending->OnCaptured = MoveTemp(OnCaptured);
 
-    // Bind a one-shot handler to the screenshot delegate
-    TSharedPtr<FDelegateHandle> HandlePtr = MakeShared<FDelegateHandle>();
-    *HandlePtr = GVC->OnScreenshotCaptured().AddLambda([OnCaptured, HandlePtr, OptionalOutputPath](int32 Width, int32 Height, const TArray<FColor>& Colors)
-    {
-        // Compress to PNG
-        TArray<uint8> PNG;
-        CompressColorsToPNG(Colors, FIntPoint(Width, Height), PNG);
-
-        // Optional save
-        FString SavedPath;
-        if (!OptionalOutputPath.IsEmpty())
+    // The screenshot delegate is global; the handler removes itself on the first
+    // frame it sees, or on timeout, so it never lingers and hijacks later screenshots.
+    Pending->ScreenshotHandle = UGameViewportClient::OnScreenshotCaptured().AddLambda(
+        [Pending, OptionalOutputPath](int32 Width, int32 Height, const TArray<FColor>& Colors)
         {
-            SavedPath = SavePNGToDisk(PNG, OptionalOutputPath);
-        }
+            if (Pending->bDone) return;
 
-        // Create transient texture for preview
-        UTexture2D* Texture = FImageUtils::ImportBufferAsTexture2D(PNG);
+            TArray<uint8> PNG;
+            CompressColorsToPNG(Colors, FIntPoint(Width, Height), PNG);
 
-        FViewportCaptureResult Result;
-        Result.Texture = Texture;
-        Result.PngBytes = MoveTemp(PNG);
-        Result.Width = Width;
-        Result.Height = Height;
+            FString SavedPath;
+            if (!OptionalOutputPath.IsEmpty() && PNG.Num() > 0)
+            {
+                SavedPath = SavePNGToDisk(PNG, OptionalOutputPath);
+            }
 
-        if (OnCaptured.IsBound())
+            FViewportCaptureResult Result;
+            Result.Texture = PNG.Num() > 0 ? FImageUtils::ImportBufferAsTexture2D(PNG) : nullptr;
+            Result.PngBytes = MoveTemp(PNG);
+            Result.Width = Width;
+            Result.Height = Height;
+            Pending->Complete(Result, SavedPath);
+        });
+
+    Pending->TimeoutHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+        [Pending](float) -> bool
         {
-            OnCaptured.Execute(Result, SavedPath);
-        }
+            Pending->TimeoutHandle.Reset(); // returning false removes the ticker
+            Pending->Complete(FViewportCaptureResult(), FString());
+            return false;
+        }), FMath::Max(0.5f, TimeoutSeconds));
 
-        // Remove handler (best-effort)
-        if (GEngine && GEngine->GameViewport)
-        {
-            GEngine->GameViewport->OnScreenshotCaptured().Remove(*HandlePtr);
-        }
-    });
-
-    // Queue screenshot request (empty name sends to default, but we intercept pixels via delegate)
     FScreenshotRequest::RequestScreenshot(bShowUI);
-
-    // Remove handler on next tick to avoid leaks if engine does not trigger
-    // (in practice, engine triggers next frame; this safety is mostly redundant)
 }
 
 bool UViewportCaptureLibrary::RenderTargetToPNG(UTextureRenderTarget2D* RenderTarget, TArray<uint8>& OutPNG, int32& OutWidth, int32& OutHeight, bool bSRGB)
 {
+    OutPNG.Reset();
     if (!RenderTarget)
     {
         return false;
@@ -100,6 +137,10 @@ bool UViewportCaptureLibrary::RenderTargetToPNG(UTextureRenderTarget2D* RenderTa
 
     OutWidth = RenderTarget->SizeX;
     OutHeight = RenderTarget->SizeY;
+    if (Bitmap.Num() != OutWidth * OutHeight)
+    {
+        return false;
+    }
     CompressColorsToPNG(Bitmap, FIntPoint(OutWidth, OutHeight), OutPNG);
     return OutPNG.Num() > 0;
 }
@@ -112,19 +153,17 @@ FString UViewportCaptureLibrary::SavePNGToDisk(const TArray<uint8>& PNG, const F
         Path = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("NanoBanana") / TEXT("Viewport.png"));
     }
     EnsureDirectory(FPaths::GetPath(Path));
-    FFileHelper::SaveArrayToFile(PNG, *Path);
-    return Path;
+    return FFileHelper::SaveArrayToFile(PNG, *Path) ? Path : FString();
 }
 
 void UViewportCaptureLibrary::CompressColorsToPNG(const TArray<FColor>& Colors, const FIntPoint& Size, TArray<uint8>& OutPNG)
 {
     OutPNG.Reset();
-    IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
-    TSharedPtr<IImageWrapper> ImageWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::PNG);
-
-    const int32 Width = Size.X;
-    const int32 Height = Size.Y;
-
-    ImageWrapper->SetRaw(Colors.GetData(), Colors.Num() * sizeof(FColor), Width, Height, ERGBFormat::BGRA, 8);
-    OutPNG = ImageWrapper->GetCompressed(100);
+    if (Size.X <= 0 || Size.Y <= 0 || Colors.Num() != Size.X * Size.Y)
+    {
+        return;
+    }
+    TArray64<uint8> Png64;
+    FImageUtils::PNGCompressImageArray(Size.X, Size.Y, TArrayView64<const FColor>(Colors.GetData(), Colors.Num()), Png64);
+    OutPNG = TArray<uint8>(Png64.GetData(), (int32)Png64.Num());
 }

@@ -1,4 +1,5 @@
-// Project Settings > Plugins > Nano Banana / Gemini Images
+// Project Settings > Plugins > Nano Banana / Gemini Images   (project-wide, DefaultGame.ini)
+// Project Settings > Plugins > Nano Banana - API Keys         (per user, never committed or staged)
 #pragma once
 
 #include "CoreMinimal.h"
@@ -11,11 +12,11 @@ struct NANOBANANABRIDGE_API FGoogleVendorConfig
 {
     GENERATED_BODY()
 
-    /** Gemini API key. Falls back to env var GEMINI_API_KEY (then GOOGLE_API_KEY) when blank. */
-    UPROPERTY(EditAnywhere, Config, Category="Google")
+    /** LEGACY: keys used to live in DefaultGame.ini. Migrated to UNanoBananaUserSettings on editor start; not editable. */
+    UPROPERTY(Config)
     FString ApiKey;
 
-    /** Override base URL. Default: https://generativelanguage.googleapis.com/v1beta */
+    /** Override base URL (e.g. your own proxy). Default: https://generativelanguage.googleapis.com/v1beta */
     UPROPERTY(EditAnywhere, Config, Category="Google", AdvancedDisplay)
     FString BaseUrlOverride;
 };
@@ -25,11 +26,11 @@ struct NANOBANANABRIDGE_API FFalVendorConfig
 {
     GENERATED_BODY()
 
-    /** FAL key. Falls back to env var FAL_KEY when blank. */
-    UPROPERTY(EditAnywhere, Config, Category="FAL")
+    /** LEGACY: see FGoogleVendorConfig::ApiKey. */
+    UPROPERTY(Config)
     FString ApiKey;
 
-    /** When true, always submit via queue endpoint (queue.fal.run) instead of trying sync first. */
+    /** When true, always submit via the queue (queue.fal.run) instead of trying sync first. Recommended for 4K/8K. */
     UPROPERTY(EditAnywhere, Config, Category="FAL")
     bool bAlwaysUseQueue = false;
 
@@ -47,19 +48,19 @@ struct NANOBANANABRIDGE_API FReplicateVendorConfig
 {
     GENERATED_BODY()
 
-    /** Replicate API token. Falls back to env var REPLICATE_API_TOKEN when blank. */
-    UPROPERTY(EditAnywhere, Config, Category="Replicate")
+    /** LEGACY: see FGoogleVendorConfig::ApiKey. */
+    UPROPERTY(Config)
     FString ApiKey;
 
-    /** Send "Prefer: wait" header to attempt sync (up to 60s) before falling back to polling. */
+    /** Send "Prefer: wait" to get the result in the first response when possible, before falling back to polling. */
     UPROPERTY(EditAnywhere, Config, Category="Replicate")
     bool bPreferSyncWait = true;
 
-    /** Optional: pin a specific version hash for the NanoBanana slug (use when the bare model id is rejected). */
+    /** Optional: pin a version hash for Nano Banana (legacy). Uses POST /v1/predictions instead of the model endpoint. */
     UPROPERTY(EditAnywhere, Config, Category="Replicate", AdvancedDisplay)
     FString NanoBananaVersionHash;
 
-    /** Optional: pin a specific version hash for the NanoBananaPro slug. */
+    /** Optional: pin a version hash for Nano Banana Pro. */
     UPROPERTY(EditAnywhere, Config, Category="Replicate", AdvancedDisplay)
     FString NanoBananaProVersionHash;
 
@@ -68,20 +69,48 @@ struct NANOBANANABRIDGE_API FReplicateVendorConfig
     FString BaseUrlOverride;
 };
 
+/**
+ * Per-user API keys. Stored in Saved/Config/<Platform>Editor/EditorPerProjectUserSettings.ini,
+ * which is neither committed nor staged into packaged builds. Env vars are the fallback.
+ * Shipping games should call a server-side proxy (see the base-URL overrides) instead of holding keys.
+ */
+UCLASS(Config=EditorPerProjectUserSettings, meta=(DisplayName="Nano Banana - API Keys"))
+class NANOBANANABRIDGE_API UNanoBananaUserSettings : public UDeveloperSettings
+{
+    GENERATED_BODY()
+public:
+    /** Gemini API key. Falls back to env var GEMINI_API_KEY, then GOOGLE_API_KEY. */
+    UPROPERTY(EditAnywhere, Config, Category="API Keys", meta=(PasswordField=true))
+    FString GoogleApiKey;
+
+    /** FAL key. Falls back to env var FAL_KEY. */
+    UPROPERTY(EditAnywhere, Config, Category="API Keys", meta=(PasswordField=true))
+    FString FalApiKey;
+
+    /** Replicate API token. Falls back to env var REPLICATE_API_TOKEN. */
+    UPROPERTY(EditAnywhere, Config, Category="API Keys", meta=(PasswordField=true))
+    FString ReplicateApiToken;
+
+    virtual FName GetCategoryName() const override { return TEXT("Plugins"); }
+
+    /** Configured key for a vendor (no env fallback). */
+    FString GetConfiguredKey(ENanoBananaVendor Vendor) const;
+};
+
 UCLASS(Config=Game, DefaultConfig, meta=(DisplayName="Nano Banana / Gemini Images"))
 class NANOBANANABRIDGE_API UNanoBananaSettings : public UDeveloperSettings
 {
     GENERATED_BODY()
 public:
-    // ---------------- Vendor selection ----------------
+    // ---------------- Defaults ----------------
 
-    /** Default vendor used when a request leaves Vendor unspecified. */
+    /** Vendor used when a request says Auto. Auto here = first vendor with a configured key (Google, FAL, Replicate). */
     UPROPERTY(EditAnywhere, Config, Category="Defaults")
-    ENanoBananaVendor DefaultVendor = ENanoBananaVendor::Fal;
+    ENanoBananaVendor DefaultVendor = ENanoBananaVendor::Auto;
 
-    /** Default model tier used when a request leaves Model unspecified. */
+    /** Model used when a request says Default. (Default here means Nano Banana 3.) */
     UPROPERTY(EditAnywhere, Config, Category="Defaults")
-    ENanoBananaModel DefaultModel = ENanoBananaModel::NanoBanana2;
+    ENanoBananaModel DefaultModel = ENanoBananaModel::NanoBanana3;
 
     UPROPERTY(EditAnywhere, Config, Category="Defaults")
     ENanoBananaAspect DefaultAspect = ENanoBananaAspect::Auto;
@@ -95,7 +124,8 @@ public:
     UPROPERTY(EditAnywhere, Config, Category="Defaults", meta=(ClampMin="1", ClampMax="8"))
     int32 DefaultNumImages = 1;
 
-    UPROPERTY(EditAnywhere, Config, Category="Defaults")
+    /** DEPRECATED: appended to prompts as "Avoid: ..." (no vendor has a native negative prompt). */
+    UPROPERTY(EditAnywhere, Config, Category="Defaults", AdvancedDisplay)
     FString DefaultNegativePrompt;
 
     // ---------------- Per-vendor configuration ----------------
@@ -115,11 +145,11 @@ public:
     UPROPERTY(EditAnywhere, Config, Category="Output")
     FString OutputDirectory = TEXT("Saved/NanoBanana");
 
-    /** When true, dumps each request/response JSON to OutputDirectory/Debug/. */
+    /** When true, dumps each request/response JSON to OutputDirectory/Debug/. Bodies include base64 images, not keys. */
     UPROPERTY(EditAnywhere, Config, Category="Output")
     bool bSaveDebugRequestResponse = false;
 
-    /** Soft timeout for the initial sync attempt before switching to queue/poll mode (FAL/Replicate). */
+    /** Timeout for each individual HTTP request (sync attempts, queue submit, polls, downloads). */
     UPROPERTY(EditAnywhere, Config, Category="Behavior", meta=(ClampMin="5", ClampMax="600"))
     int32 RequestTimeoutSeconds = 60;
 
@@ -129,9 +159,22 @@ public:
 
     // ---------------- Helpers ----------------
 
-    /** Returns the effective API key for the given vendor: configured value, or env-var fallback. */
+    /** Effective API key: per-user settings, then (with a warning) legacy DefaultGame.ini, then env vars. */
     FString GetEffectiveApiKey(ENanoBananaVendor Vendor) const;
+
+    /** Settings-UI / error hint naming where a vendor's key can be set. */
+    static FString GetMissingKeyHint(ENanoBananaVendor Vendor);
+
+    /**
+     * Editor: move keys found in DefaultGame.ini into the per-user settings and
+     * rewrite DefaultGame.ini without them. Non-editor: warn that keys were packaged.
+     * Called once at module startup.
+     */
+    static void MigrateLegacyKeys();
 
     /** Convenience accessor matching UDeveloperSettings idiom. */
     static const UNanoBananaSettings& Get();
+
+private:
+    const FString& GetLegacyKey(ENanoBananaVendor Vendor) const;
 };

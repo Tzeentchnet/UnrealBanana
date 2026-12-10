@@ -1,15 +1,17 @@
-// Slate window with a prompt textbox + vendor/model dropdowns + Generate button.
-// Calls UNanoBananaBridgeAsyncAction::CaptureViewportAndGenerate against the active viewport.
+// Slate window: prompt + vendor/model dropdowns + Generate / Cancel.
+// While PIE runs, the game viewport is captured and sent as a reference image;
+// otherwise the request is text-only.
 #pragma once
 
 #include "CoreMinimal.h"
 #include "Widgets/SCompoundWidget.h"
+#include "UObject/StrongObjectPtr.h"
 #include "NanoBananaTypes.h"
+#include "NanoBananaBridgeAsyncAction.h"
 
 class SWindow;
-class SEditableTextBox;
+class SMultiLineEditableTextBox;
 class STextBlock;
-class UNanoBananaBridgeAsyncAction;
 
 class SGenerateFromViewportWindow : public SCompoundWidget
 {
@@ -19,19 +21,30 @@ public:
     SLATE_END_ARGS()
 
     void Construct(const FArguments& InArgs);
+    virtual ~SGenerateFromViewportWindow() override;
+
+    /** Cancel any running request without updating the UI (window closing). */
+    void CancelSilently();
 
 private:
     FReply OnGenerateClicked();
+    FReply OnCancelClicked();
     FReply OnCloseClicked();
 
     void SetStatus(const FString& Stage);
+    void FinishRun();
+    bool IsRunning() const { return ActiveAction.IsValid(); }
 
-    TSharedPtr<SEditableTextBox> PromptBox;
+    TSharedPtr<SMultiLineEditableTextBox> PromptBox;
     TSharedPtr<STextBlock> StatusText;
     TWeakPtr<SWindow> ParentWindow;
 
-    ENanoBananaVendor SelectedVendor = ENanoBananaVendor::Fal;
-    ENanoBananaModel  SelectedModel  = ENanoBananaModel::NanoBanana2;
+    TArray<TSharedPtr<ENanoBananaVendor>> VendorOptions;
+    TArray<TSharedPtr<ENanoBananaModel>> ModelOptions;
+    ENanoBananaVendor SelectedVendor = ENanoBananaVendor::Auto;
+    ENanoBananaModel  SelectedModel  = ENanoBananaModel::Default;
 
-    TWeakObjectPtr<UNanoBananaBridgeAsyncAction> ActiveAction;
+    /** Strong reference for the request's lifetime (the editor world has no game instance). */
+    TStrongObjectPtr<UNanoBananaBridgeAsyncAction> ActiveAction;
+    FDelegateHandle ProgressHandle, CompletedHandle, FailedHandle;
 };

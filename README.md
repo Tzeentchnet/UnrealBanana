@@ -1,11 +1,30 @@
 # Unreal Banana
 
-An Unreal Engine 5.7 plugin that turns your viewport (or any prompt) into
+An Unreal Engine 5.8 plugin that turns your viewport (or any prompt) into
 AI-generated images using Google's **Nano Banana** family of models. Pick
 your vendor — **Google Gemini**, **FAL.ai**, or **Replicate** — drop in an
 API key, and generate from Blueprint, UMG, or the editor toolbar.
 
 > Looking for a list of what changed recently? See [Changelog.md](Changelog.md).
+
+---
+
+## Documentation
+
+This README covers install, keys, settings and a quick start. The
+[docs/](docs/README.md) folder goes further:
+
+- [Overview](docs/overview.md): what the plugin does, the model table with
+  capabilities, the modules, and what happens during one generation.
+- [Providers](docs/providers.md): how each vendor is called (endpoints,
+  authentication, how request fields are sent, polling, downloads, errors),
+  and how to route requests through your own server.
+- [Usage notes](docs/usage.md): choosing a vendor and model, reference
+  images, output files, cancelling, timeouts, security, and known
+  limitations.
+
+Contributors: see [docs/design.md](docs/design.md) for the internals and
+[docs/roadmap.md](docs/roadmap.md) for planned work and the latest audit.
 
 ---
 
@@ -20,17 +39,28 @@ API key, and generate from Blueprint, UMG, or the editor toolbar.
   the optional `PromptTextBox`, `ProgressBar`, `ResultImage`, `VendorCombo`,
   `ModelCombo`, and `CancelButton` widgets — everything is auto-wired.
 
-Supported models:
+Supported models (the full table, with capabilities, lives in
+`FNanoBananaModelRegistry`; Blueprint: `Get Available Models`):
 
-| Tier | Google | FAL.ai | Replicate |
+| Model | Google | FAL.ai (text / edit) | Replicate |
 |---|---|---|---|
-| **Nano Banana**   | `gemini-2.5-flash-image`         | `fal-ai/nano-banana`     | `google/nano-banana` |
-| **Nano Banana 2** | `gemini-3.1-flash-image-preview` | `fal-ai/nano-banana-2`   | `google/nano-banana` * |
-| **Nano Banana Pro** | `gemini-3-pro-image-preview`   | `fal-ai/nano-banana-pro` | `google/nano-banana-pro` |
+| **Nano Banana 3** *(default)* | `gemini-nano-banana-3` | `google/nano-banana-3` · `/edit` | `google/nano-banana-3` |
+| Nano Banana 2.1 | `gemini-nano-banana-2.1` | `google/nano-banana-2.1` · `/edit` | `google/nano-banana-2.1` |
+| Nano Banana 2 Lite | `gemini-3.1-flash-lite-image` | — | `google/nano-banana-2-lite` |
+| Nano Banana 2 | `gemini-3.1-flash-image` | `fal-ai/nano-banana-2` · `/edit` | `google/nano-banana-2` |
+| Nano Banana Pro | `gemini-3-pro-image` | `fal-ai/nano-banana-pro` · `/edit` | `google/nano-banana-pro` |
+| Nano Banana *(legacy)* | `gemini-2.5-flash-image` | `fal-ai/nano-banana` · `/edit` | `google/nano-banana` |
 
-`*` Replicate hadn't published a dedicated `-2` slug at time of writing; pick
-**Custom** with your own model id (and optional version hash) if it appears
-later.
+On FAL, requests with reference images go to the `/edit` endpoint
+automatically. Pick **Custom** and set `CustomModelId` to target anything not
+in the table (Replicate accepts `owner/model` or `owner/model:version`).
+
+Requests are checked against the model before anything is sent: an
+unsupported resolution (8K is NB3-only, 0.5K is NB2-only), aspect ratio,
+reference count, thinking level or transparent background fails immediately
+with a clear message. Reference images that can't be read fail the request
+instead of being silently dropped. The per-model limits are listed in
+[docs/overview.md](docs/overview.md#models).
 
 ---
 
@@ -74,37 +104,18 @@ tiers.
 
 ## Configure the plugin
 
-Open **Edit → Project Settings → Plugins → Nano Banana / Gemini Images** and
-fill in the keys for the vendors you want to use:
+### API keys (per user, never committed)
 
-- **Defaults**
-  - `Default Vendor` — which vendor a Blueprint call uses if it doesn't
-    specify one. (Default: `Fal`.)
-  - `Default Model` — `NanoBanana` / `NanoBanana 2` / `NanoBanana Pro` /
-    `Custom`. (Default: `NanoBanana 2`.)
-  - `Default Aspect`, `Default Resolution`, `Default Output Format`,
-    `Default Num Images`, `Default Negative Prompt`.
-- **Vendors → Google** — paste your Gemini key into `Api Key`.
-- **Vendors → Fal** — paste your FAL key into `Api Key`. Tick
-  `Always Use Queue` if you only want the async/queue endpoint.
-- **Vendors → Replicate** — paste your Replicate token into `Api Key`. Leave
-  `Prefer Sync Wait` on for the lowest-latency path. If Replicate complains
-  about an unknown model id, paste a specific version hash into
-  `Nano Banana Version Hash` / `Nano Banana Pro Version Hash`.
-- **Output**
-  - `Output Directory` — where saved images go. Default:
-    `Saved/NanoBanana` (project-relative).
-  - `Save Debug Request Response` — when on, every request and response JSON
-    is dumped to `Saved/NanoBanana/Debug/`. Handy when debugging.
-- **Behavior**
-  - `Request Timeout Seconds` — soft timeout before sync→queue fallback.
-  - `Max Poll Seconds` — total time spent polling a queued job before giving
-    up.
+Open **Edit → Project Settings → Plugins → Nano Banana - API Keys** and paste
+the keys for the vendors you use. They are stored in your per-user
+`Saved/Config/…/EditorPerProjectUserSettings.ini`, which is not committed and
+not staged into packaged builds.
 
-### Don't want to commit your keys?
+Keys that older versions saved in `Config/DefaultGame.ini` are moved there
+automatically the first time the editor starts (a warning is logged; if that
+file was ever committed with keys, rotate them).
 
-Leave the `Api Key` field empty in Project Settings and set the matching
-environment variable. The plugin reads them automatically:
+Environment variables work as a fallback:
 
 | Vendor | Environment variable(s) |
 |---|---|
@@ -118,6 +129,41 @@ On Windows (PowerShell, persistent for the user):
 [Environment]::SetEnvironmentVariable("GEMINI_API_KEY", "AIza...", "User")
 ```
 
+Shipping games should not hold vendor keys at all: point the base-URL
+overrides at your own proxy server instead. See
+[Routing through your own server](docs/providers.md#routing-through-your-own-server)
+for what the proxy has to handle.
+
+### Project settings
+
+**Edit → Project Settings → Plugins → Nano Banana / Gemini Images**:
+
+- **Defaults**
+  - `Default Vendor` — used when a request says `Auto`. `Auto` here means
+    the first vendor with a key, in the order Google, FAL, Replicate.
+    (Default: `Auto`.)
+  - `Default Model` — used when a request says `Default`. (Default:
+    `Nano Banana 3`.)
+  - `Default Aspect`, `Default Resolution`, `Default Output Format`,
+    `Default Num Images`.
+  - `Default Negative Prompt` *(deprecated)* — no vendor has a native
+    negative prompt; it is appended to the prompt as `Avoid: …`.
+- **Vendors → Google** — optional base-URL override.
+- **Vendors → Fal** — tick `Always Use Queue` for slow jobs (4K/8K, many
+  references) so the sync attempt is skipped.
+- **Vendors → Replicate** — leave `Prefer Sync Wait` on for the
+  lowest-latency path. The version-hash fields are optional; official models
+  are called through `/v1/models/{owner}/{name}/predictions` and need none.
+- **Output**
+  - `Output Directory` — where saved images go. Default: `Saved/NanoBanana`
+    (relative to the project directory).
+  - `Save Debug Request Response` — dumps each request/response JSON to
+    `Saved/NanoBanana/Debug/`.
+- **Behavior**
+  - `Request Timeout Seconds` — timeout for each HTTP request (sync calls,
+    queue submit, polls, downloads).
+  - `Max Poll Seconds` — total time spent polling a queued job.
+
 ---
 
 ## Try it
@@ -125,18 +171,32 @@ On Windows (PowerShell, persistent for the user):
 ### From the editor
 
 `Tools → Generate from Viewport (Nano Banana)` → type a prompt → pick a
-vendor and model → **Generate**. If a PIE viewport is active, the current
-view is sent as a reference image; otherwise it's a text-only generation.
-Outputs land in `Saved/NanoBanana/`.
+vendor and model → **Generate**. If PIE is running, the game viewport is
+sent as a reference image; otherwise it's a text-only generation. **Cancel**
+stops a running request, and closing the window cancels it too. Outputs land
+in `Saved/NanoBanana/` as `NanoBanana_<timestamp>_<id>_Result.png`.
 
 ### From Blueprint
 
 - `Capture Viewport And Generate` — captures the viewport, sends it with
   your prompt, returns `OnCompleted(Results, CompositePath)`.
-- `Generate Image` — accepts a full `Nano Banana Request` struct (prompt,
-  vendor, model, aspect, resolution, reference images...).
+- `Generate Image` — accepts a full `Nano Banana Request` struct: prompt,
+  vendor (`Auto` by default), model (`Default`), aspect (including
+  `Match input image`), resolution (0.5K–8K), `Num Images` (1–8; vendors
+  that return one image per call are called in parallel), thinking level,
+  transparent background, and reference images (textures of any format,
+  render targets or files).
 - Both expose `OnProgress(Percent, Stage)`, `OnFailed(Error)`, and a
   `Cancel()` function.
+- `Validate Request` checks a request without sending it; `Get Available
+  Models` / `Get Model Info` expose the model registry for your own UI.
+- Results carry `Image Bytes` (PNG, JPEG or WebP; see `Mime Type`), a
+  transient `Texture` and the `Saved Path`. When the request had a reference
+  image, a side-by-side composite is saved too.
+
+From C++, bind the `OnProgressNative` / `OnCompletedNative` /
+`OnFailedNative` delegates and call `Activate()`. The action keeps itself
+alive until it finishes, including in editor tools with no game instance.
 
 ### From UMG
 
@@ -149,7 +209,9 @@ named widgets and they'll be auto-wired:
 - `ResultImage` — `Image`
 - `CancelButton` — `Button`
 
-Call `StartFromViewport` or `StartWithPrompt` from your widget BP.
+Call `StartFromViewport` / `StartWithPrompt` (capture the viewport first)
+or `GenerateFromPrompt` (text only) from your widget BP. Starting again
+cancels the previous request.
 
 ---
 
@@ -164,87 +226,56 @@ Call `StartFromViewport` or `StartWithPrompt` from your widget BP.
 - **UnrealBananaEditor** — Tools menu entry + Slate generation window
   (Editor only).
 
+How the modules work together is described in
+[docs/overview.md](docs/overview.md#what-happens-during-one-generation);
+the internal design is in [docs/design.md](docs/design.md).
+
 ---
 
 ## Build the plugin standalone
 
-From an Engine checkout:
+From a UE 5.8 install:
 
 ```bat
 Engine\Build\BatchFiles\RunUAT.bat BuildPlugin ^
   -Plugin="%CD%\UnrealBanana.uplugin" ^
-  -Package="%CD%\Dist\UnrealBanana" -Rocket
+  -Package="%CD%\Dist\UnrealBanana" -TargetPlatforms=Win64 -Rocket
 ```
+
+Building the editor target on Windows needs the **.NET Framework 4.6+
+Developer Pack / SDK** (the engine's `SwarmInterface` module requires it).
+
+Run the tests in the editor:
+`UnrealEditor.exe <Project>.uproject -ExecCmds="Automation RunTests UnrealBanana; Quit" -unattended -nullrhi`.
 
 ---
 
 ## Troubleshooting
 
-- **"Missing API key for vendor X"** — fill the field in Project Settings
-  *or* set the env var listed above and restart the editor.
-- **FAL job times out** — increase `Max Poll Seconds`, or tick
-  `Always Use Queue` so sync isn't even attempted.
-- **Replicate returns 422 "Invalid version"** — paste a known-good version
-  hash from the model page into the matching `Version Hash` field.
-- **Editor button does nothing in a fresh project** — run a PIE session at
-  least once so a `GameViewport` exists; otherwise the window falls back to
-  text-only generation (no reference image).
+- **"No API key configured for any vendor" / "missing API key"** — set the
+  key under *Nano Banana - API Keys*, or the env var above, then restart
+  the editor if you used an env var.
+- **"… doesn't support resolution / aspect ratio / thinking level"** — the
+  request was checked against the model and not sent. Pick another model or
+  value (see the table above).
+- **"Reference image N: couldn't read …"** — the reference couldn't be
+  encoded. Use a render target or a file path for that image.
+- **FAL "sync request didn't finish within N s"** — tick
+  `Always Use Queue`, or raise `Request Timeout Seconds`. The plugin won't
+  silently resubmit a job that may still be running.
+- **"Gemini blocked the prompt (SAFETY)" / "finishReason IMAGE_SAFETY"** —
+  the vendor refused the request; rephrase the prompt.
 - **Want to inspect what was sent** — turn on `Save Debug Request Response`
-  and look in `Saved/NanoBanana/Debug/`.
+  and look in `Saved/NanoBanana/Debug/`. [docs/providers.md](docs/providers.md)
+  shows how each request field maps to each vendor's API.
+- **Canceled, but the vendor still billed the job** — cancelling stops the
+  plugin waiting; it doesn't stop a job the vendor already accepted. See
+  [Usage notes → Cancelling](docs/usage.md#cancelling).
+
+More pitfalls and tips are in [docs/usage.md](docs/usage.md).
 
 ---
 
 ## License
 
 MIT License — Copyright (c) 2026 Kenneth Peters (Tzeentchnet). See [LICENSE](LICENSE).
-# Unreal Banana (UE5 Plugin)
-
-Capture the viewport, send it to Nano Banana with a user prompt, display progress and results, and save two images: the raw result and a side-by-side composite of input+result.
-
-## Modules
-- ViewportCapture: Async viewport capture to PNG bytes or file; render target utilities.
-- NanoBananaBridge: HTTP bridge, async Blueprint node to capture+send+save.
-- ImageComposer: CPU-side composition of two PNGs side-by-side.
-- UIProgress: Minimal `UUserWidget` base that wires progress/results to UMG.
-
-## Quick Start
-1. Copy `UnrealBanana` into your project `Plugins/` folder.
-2. Enable the plugin in Project Settings → Plugins.
-3. Configure Project Settings → Nano Banana / Gemini Images:
-   - `ApiBaseUrl`:
-     - `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`
-   - `ApiKey`: Your Gemini API key
-   - `bUseGenerateContent`: true (required)
-   - `DefaultWidth`/`DefaultHeight`, `DefaultNumImages`, and `DefaultNegativePrompt` as needed
-4. Create a UMG Widget inheriting from `NanoBananaWidgetBase` and add:
-   - `EditableTextBox` (named `PromptTextBox`, optional)
-   - `ProgressBar` (named `ProgressBar`, optional)
-   - `Image` (named `ResultImage`, optional)
-5. From Blueprint/UI, call `StartFromViewport` or `StartWithPrompt`.
-
-## Blueprint API
-- `NanoBananaBridgeAsyncAction::CaptureAndGenerate(WorldContext, Prompt, bShowUI)`
-  - Delegates: `OnProgress(Percent, Stage)`, `OnCompleted(Texture, ResultPath, CompositePath)`, `OnFailed(Error)`.
-- `ViewportCaptureLibrary::CaptureCurrentViewportToPNG(WorldContext, bShowUI, OptionalOutputPath, OnCaptured)`
-- `ImageComposerLibrary::ComposeSideBySidePNGs(LeftPNG, RightPNG, OutCompositePNG, Padding)`
-- `NanoBananaBridgeAsyncAction::CaptureAndGenerateAdvanced(WorldContext, Prompt, OptionalMaskRT, NumImages, Width, Height, NegativePrompt, bShowUI)`
-  - Adds optional mask (render target), output size, candidate count, and negative prompt.
-
-## Notes
-- Screenshot capture uses `UGameViewportClient::OnScreenshotCaptured` + `FScreenshotRequest::RequestScreenshot`.
- - This plugin targets Gemini 2.5 Flash only via `:generateContent` on the `gemini-2.5-flash` model. The request includes `tools: [{ image_generation: {} }]` and `tool_config.image_generation` options.
- - Response parsing scans for any `inline_data.data` image parts and decodes PNGs. Multiple images are saved with index suffixes; the first is returned to the UI.
- - Output directory defaults to `Saved/NanoBanana/` (configurable in settings).
-
-### Advanced (size, quantity, mask)
-- Use `CaptureAndGenerateAdvanced` to set `NumImages`, `Width`, `Height`, and `NegativePrompt` per-call.
-- Provide a `UTextureRenderTarget2D` as `OptionalMaskRT` for inpainting/edits; it’s sent as a PNG `mask` under the image_generation tool config.
-- Settings defaults are in Project Settings → Nano Banana / Gemini Images.
-- For cutting-edge Gemini schema changes, paste a JSON fragment in `AdvancedRequestJSON` (settings). It shallow-merges into the root request (e.g., to override `toolConfig` fields). This is useful to match examples like in the Zenn article.
-
-Notes:
-- If `NumImages > 1`, all images are saved to disk with index suffixes, and the first is returned to the UI.
-- The request uses snake_case `tool_config.image_generation` fields (per current docs): `number_of_images`, `image_dimensions { width, height }`, optional `negative_prompt`, optional `mask.inline_data`.
-
-## License
-Proprietary / Internal use only (adjust as needed).

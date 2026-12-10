@@ -30,6 +30,9 @@ public class NanoBananaBridge : ModuleRules
         {
             "ViewportCapture",
             "ImageComposer",
+            "ImageCore",
+            "RenderCore",
+            "RHI",
             "Projects"
         });
     }

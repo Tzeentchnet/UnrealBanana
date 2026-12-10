@@ -28,7 +28,7 @@ namespace NanoBanana::Http
         FPollLoop();
         ~FPollLoop();
 
-        /** Build a request for one poll iteration (allows custom headers). */
+        /** Build a request for one poll iteration (headers, per-request timeout). */
         TFunction<TSharedRef<IHttpRequest, ESPMode::ThreadSafe>(void)> RequestFactory;
 
         /** Inspect a response body + status code; decide whether to continue or stop. */
@@ -48,7 +48,6 @@ namespace NanoBanana::Http
 
     private:
         void ScheduleNext();
-        bool TickPoll(float Dt);
         void IssueRequest();
 
         FTSTicker::FDelegateHandle TickerHandle;

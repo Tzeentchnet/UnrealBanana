@@ -18,37 +18,47 @@ class UIPROGRESS_API UNanoBananaWidgetBase : public UUserWidget
     GENERATED_BODY()
 public:
     UPROPERTY(meta=(BindWidgetOptional))
-    UEditableTextBox* PromptTextBox = nullptr;
+    TObjectPtr<UEditableTextBox> PromptTextBox = nullptr;
 
     UPROPERTY(meta=(BindWidgetOptional))
-    UProgressBar* ProgressBar = nullptr;
+    TObjectPtr<UProgressBar> ProgressBar = nullptr;
 
     UPROPERTY(meta=(BindWidgetOptional))
-    UImage* ResultImage = nullptr;
+    TObjectPtr<UImage> ResultImage = nullptr;
+
+    /** Options: Auto + every vendor. Filled from the model registry. */
+    UPROPERTY(meta=(BindWidgetOptional))
+    TObjectPtr<UComboBoxString> VendorCombo = nullptr;
+
+    /** Options: Default + every built-in model. Filled from the model registry. */
+    UPROPERTY(meta=(BindWidgetOptional))
+    TObjectPtr<UComboBoxString> ModelCombo = nullptr;
 
     UPROPERTY(meta=(BindWidgetOptional))
-    UComboBoxString* VendorCombo = nullptr;
+    TObjectPtr<UButton> CancelButton = nullptr;
 
-    UPROPERTY(meta=(BindWidgetOptional))
-    UComboBoxString* ModelCombo = nullptr;
-
-    UPROPERTY(meta=(BindWidgetOptional))
-    UButton* CancelButton = nullptr;
-
-    /** Captures the viewport, then submits using the prompt + vendor/model combo selections. */
+    /** Captures the viewport, then submits using PromptTextBox + the combo selections. */
     UFUNCTION(BlueprintCallable, Category="Nano Banana")
     void StartFromViewport(bool bShowUI = true);
 
-    /** Submits with the given prompt + vendor/model combo selections (or settings defaults if combos unbound). */
+    /** Captures the viewport, then submits the given prompt with the combo selections. */
     UFUNCTION(BlueprintCallable, Category="Nano Banana")
     void StartWithPrompt(const FString& Prompt, bool bShowUI = true);
+
+    /** Text-only generation (no viewport capture) with the given prompt and the combo selections. */
+    UFUNCTION(BlueprintCallable, Category="Nano Banana")
+    void GenerateFromPrompt(const FString& Prompt);
 
     /** Cancels any in-flight request. */
     UFUNCTION(BlueprintCallable, Category="Nano Banana")
     void CancelGeneration();
 
+    UFUNCTION(BlueprintPure, Category="Nano Banana")
+    bool IsGenerating() const;
+
 protected:
     virtual void NativeConstruct() override;
+    virtual void NativeDestruct() override;
 
     UFUNCTION(BlueprintImplementableEvent, Category="Nano Banana")
     void OnStageChanged(const FString& Stage);
@@ -59,16 +69,24 @@ protected:
     UFUNCTION(BlueprintImplementableEvent, Category="Nano Banana")
     void OnFailed(const FString& Error);
 
-    /** Read the current vendor/model selections from the combos (falls back to settings defaults). */
+    /** Current vendor/model selections (Auto / Default when the combos are unbound). */
     ENanoBananaVendor GetSelectedVendor() const;
     ENanoBananaModel  GetSelectedModel() const;
 
-    /** Populates the vendor/model combo boxes from enum reflection. */
+    /** Populates the vendor/model combo boxes from the model registry. */
     void PopulateCombos();
 
 private:
     UPROPERTY()
     TObjectPtr<UNanoBananaBridgeAsyncAction> ActiveAction;
+
+    /** Parallel to the combo options. */
+    TArray<ENanoBananaVendor> VendorOptions;
+    TArray<ENanoBananaModel> ModelOptions;
+
+    void StartAction(UNanoBananaBridgeAsyncAction* Action);
+    /** Cancel the in-flight action; when !bNotify, unbind first so no Blueprint event fires. */
+    void StopActive(bool bNotify);
 
     UFUNCTION()
     void HandleProgress(float P, const FString& Stage);

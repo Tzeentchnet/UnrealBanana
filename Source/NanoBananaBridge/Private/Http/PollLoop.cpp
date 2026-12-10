@@ -1,5 +1,6 @@
 #include "PollLoop.h"
 #include "HttpModule.h"
+#include "HAL/PlatformTime.h"
 #include "Interfaces/IHttpResponse.h"
 
 namespace NanoBanana::Http
@@ -87,7 +88,7 @@ namespace NanoBanana::Http
                 if (!bSucceeded || !Resp.IsValid())
                 {
                     Pinned->bDone = true;
-                    if (Pinned->OnFailed) Pinned->OnFailed(TEXT("Poll request failed (network)."));
+                    if (Pinned->OnFailed) Pinned->OnFailed(TEXT("Poll request failed (network error or timeout)."));
                     return;
                 }
 
@@ -119,10 +120,5 @@ namespace NanoBanana::Http
             });
 
         Req->ProcessRequest();
-    }
-
-    bool FPollLoop::TickPoll(float /*Dt*/)
-    {
-        return false;
     }
 }

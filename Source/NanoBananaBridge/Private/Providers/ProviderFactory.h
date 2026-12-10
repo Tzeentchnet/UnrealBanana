@@ -10,5 +10,6 @@ class IImageGenProvider;
 class FProviderFactory
 {
 public:
-    static TSharedPtr<IImageGenProvider, ESPMode::ThreadSafe> Make(ENanoBananaVendor Vendor);
+    /** Model must be resolved (not Default); on Google it picks generateContent or Interactions from the registry. */
+    static TSharedPtr<IImageGenProvider, ESPMode::ThreadSafe> Make(ENanoBananaVendor Vendor, ENanoBananaModel Model);
 };

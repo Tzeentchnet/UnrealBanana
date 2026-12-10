@@ -12,8 +12,15 @@ FString FNanoBananaTypeUtils::AspectToString(ENanoBananaAspect Aspect)
     case ENanoBananaAspect::R3x2:  return TEXT("3:2");
     case ENanoBananaAspect::R2x3:  return TEXT("2:3");
     case ENanoBananaAspect::R21x9: return TEXT("21:9");
+    case ENanoBananaAspect::R5x4:  return TEXT("5:4");
+    case ENanoBananaAspect::R4x5:  return TEXT("4:5");
+    case ENanoBananaAspect::R4x1:  return TEXT("4:1");
+    case ENanoBananaAspect::R1x4:  return TEXT("1:4");
+    case ENanoBananaAspect::R8x1:  return TEXT("8:1");
+    case ENanoBananaAspect::R1x8:  return TEXT("1:8");
+    case ENanoBananaAspect::MatchInput:
     case ENanoBananaAspect::Auto:
-    default:                       return TEXT("auto");
+    default:                       return FString();
     }
 }
 
@@ -25,8 +32,9 @@ FString FNanoBananaTypeUtils::ResolutionToString(ENanoBananaResolution Res)
     case ENanoBananaResolution::Res1K:  return TEXT("1K");
     case ENanoBananaResolution::Res2K:  return TEXT("2K");
     case ENanoBananaResolution::Res4K:  return TEXT("4K");
+    case ENanoBananaResolution::Res8K:  return TEXT("8K");
     case ENanoBananaResolution::Auto:
-    default:                            return TEXT("auto");
+    default:                            return FString();
     }
 }
 
@@ -38,6 +46,7 @@ int32 FNanoBananaTypeUtils::ResolutionToPixels(ENanoBananaResolution Res)
     case ENanoBananaResolution::Res1K:  return 1024;
     case ENanoBananaResolution::Res2K:  return 2048;
     case ENanoBananaResolution::Res4K:  return 4096;
+    case ENanoBananaResolution::Res8K:  return 8192;
     case ENanoBananaResolution::Auto:
     default:                            return 0;
     }
@@ -65,6 +74,25 @@ FString FNanoBananaTypeUtils::OutputFormatToExt(ENanoBananaOutputFormat Fmt)
     }
 }
 
+FString FNanoBananaTypeUtils::MimeToExt(const FString& Mime)
+{
+    if (Mime.Equals(TEXT("image/jpeg"), ESearchCase::IgnoreCase)) return TEXT(".jpg");
+    if (Mime.Equals(TEXT("image/webp"), ESearchCase::IgnoreCase)) return TEXT(".webp");
+    return TEXT(".png");
+}
+
+FString FNanoBananaTypeUtils::ThinkingLevelToString(ENanoBananaThinkingLevel Level)
+{
+    switch (Level)
+    {
+    case ENanoBananaThinkingLevel::Minimal: return TEXT("minimal");
+    case ENanoBananaThinkingLevel::Medium:  return TEXT("medium");
+    case ENanoBananaThinkingLevel::High:    return TEXT("high");
+    case ENanoBananaThinkingLevel::Default:
+    default:                                return FString();
+    }
+}
+
 FString FNanoBananaTypeUtils::VendorToString(ENanoBananaVendor V)
 {
     switch (V)
@@ -72,6 +100,7 @@ FString FNanoBananaTypeUtils::VendorToString(ENanoBananaVendor V)
     case ENanoBananaVendor::Google:    return TEXT("Google");
     case ENanoBananaVendor::Fal:       return TEXT("Fal");
     case ENanoBananaVendor::Replicate: return TEXT("Replicate");
+    case ENanoBananaVendor::Auto:      return TEXT("Auto");
     default:                           return TEXT("Unknown");
     }
 }
@@ -80,10 +109,23 @@ FString FNanoBananaTypeUtils::ModelToDisplayString(ENanoBananaModel M)
 {
     switch (M)
     {
-    case ENanoBananaModel::NanoBanana:    return TEXT("NanoBanana");
-    case ENanoBananaModel::NanoBanana2:   return TEXT("NanoBanana2");
-    case ENanoBananaModel::NanoBananaPro: return TEXT("NanoBananaPro");
-    case ENanoBananaModel::Custom:        return TEXT("Custom");
-    default:                              return TEXT("Unknown");
+    case ENanoBananaModel::NanoBanana:      return TEXT("NanoBanana");
+    case ENanoBananaModel::NanoBanana2:     return TEXT("NanoBanana2");
+    case ENanoBananaModel::NanoBananaPro:   return TEXT("NanoBananaPro");
+    case ENanoBananaModel::Custom:          return TEXT("Custom");
+    case ENanoBananaModel::NanoBanana3:     return TEXT("NanoBanana3");
+    case ENanoBananaModel::NanoBanana2_1:   return TEXT("NanoBanana2_1");
+    case ENanoBananaModel::NanoBanana2Lite: return TEXT("NanoBanana2Lite");
+    case ENanoBananaModel::Default:         return TEXT("Default");
+    default:                                return TEXT("Unknown");
     }
+}
+
+FString FNanoBananaTypeUtils::BuildEffectivePrompt(const FNanoBananaRequest& Request)
+{
+    if (Request.NegativePrompt.TrimStartAndEnd().IsEmpty())
+    {
+        return Request.Prompt;
+    }
+    return FString::Printf(TEXT("%s\n\nAvoid: %s"), *Request.Prompt, *Request.NegativePrompt.TrimStartAndEnd());
 }
