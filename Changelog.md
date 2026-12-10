@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.3.0 — Nano Banana 3, model registry, UE 5.8 *(unreleased)*
+## v0.3.0 — Nano Banana 3, model registry, UE 5.8
 
 Implements the v0.2.1 stabilization items from the
 [2026-12-09 audit](docs/roadmap.md#audit-2026-12-09) and the core of the
@@ -82,6 +82,9 @@ Audit ids are cited inline. Not yet verified against the live vendor APIs.
 - Widget: starting again cancels the previous run; no duplicate Cancel
   binding (M10). `TObjectPtr` members and exported capture result (L4).
 - Dead code removed (L3). `PollLoop.cpp`: added a missing include.
+- Packaged builds now include `Config/` (with the CoreRedirects), `docs/`,
+  `README.md`, `Changelog.md` and `LICENSE`; `FilterPlugin.ini` listed none
+  of them, so `BuildPlugin` left them out.
 
 ### Tests and docs
 - Request-builder tests parse the JSON and assert fields by path, including
